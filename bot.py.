@@ -1,0 +1,216 @@
+import os
+import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters
+)
+
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_IDS = {int(x.strip()) for x in os.environ["ADMIN_IDS"].split(",") if x.strip()}
+PROMO_CODE = os.getenv("PROMO_CODE", "1w_92572")
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "5"))
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Africa/Lagos"))
+PLAY_URL = os.getenv("PLAY_URL", "https://1win.ng/?open=register&p=w7h9")
+
+db = sqlite3.connect("bot.db", check_same_thread=False)
+db.execute("""CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, promo INTEGER DEFAULT 0,
+    player TEXT, approved INTEGER DEFAULT 0
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS signals (
+    id INTEGER PRIMARY KEY, safe TEXT, risk TEXT, time TEXT
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS usage (
+    user INTEGER, day TEXT, count INTEGER,
+    PRIMARY KEY(user, day)
+)""")
+db.commit()
+
+
+def user_row(uid):
+    return db.execute("SELECT promo, player, approved FROM users WHERE id=?", (uid,)).fetchone()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
+    db.commit()
+    row = user_row(uid)
+
+    if row and row[2]:
+        await update.message.reply_text("Welcome back! Use /getsignal to get a signal.")
+    elif row and row[0] and row[1]:
+        await update.message.reply_text("Your registration is awaiting admin review.")
+    elif row and row[0]:
+        await update.message.reply_text("Please enter your Player ID.")
+    else:
+        await update.message.reply_text(
+            "Welcome to Nel Titan Jet!\n\nEnter the promo code to continue."
+        )
+
+
+async def get_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    row = user_row(uid)
+
+    if not row or not row[2]:
+        await update.message.reply_text("Your account must be approved first.")
+        return
+
+    now = datetime.now(TIMEZONE)
+    day = now.strftime("%Y-%m-%d")
+    result = db.execute(
+        "SELECT count FROM usage WHERE user=? AND day=?", (uid, day)
+    ).fetchone()
+    count = result[0] if result else 0
+
+    if count >= DAILY_LIMIT:
+        await update.message.reply_text("You've reached today's signal limit.")
+        return
+
+    signal = db.execute(
+        "SELECT safe, risk, time FROM signals ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+    if not signal:
+        await update.message.reply_text("No signal is available yet. Please check later.")
+        return
+
+    db.execute(
+        "INSERT INTO usage(user,day,count) VALUES(?,?,1) "
+        "ON CONFLICT(user,day) DO UPDATE SET count=count+1",
+        (uid, day)
+    )
+    db.commit()
+
+    keyboard = [[InlineKeyboardButton("❤️ PLAY NOW", url=PLAY_URL)]]
+    await update.message.reply_text(
+        f"🔴 PUBLIC TRADE\n\n"
+        f"🕒 Time: {signal[2]}\n"
+        f"🟢 SAFE: {signal[0]}\n"
+        f"🔴 RISK: {signal[1]}",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+
+    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
+    db.commit()
+    row = user_row(uid)
+
+    if not row[0]:
+        if text != PROMO_CODE:
+            await update.message.reply_text("Incorrect promo code. Try again.")
+            return
+        db.execute("UPDATE users SET promo=1 WHERE id=?", (uid,))
+        db.commit()
+        await update.message.reply_text("Promo code accepted! Now enter your Player ID.")
+        return
+
+    if not row[1]:
+        if len(text) > 80:
+            await update.message.reply_text("Please enter a valid Player ID.")
+            return
+
+        db.execute("UPDATE users SET player=? WHERE id=?", (text, uid))
+        db.commit()
+
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ APPROVE", callback_data=f"approve:{uid}"),
+            InlineKeyboardButton("❌ REJECT", callback_data=f"reject:{uid}")
+        ]])
+
+        for admin in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    admin,
+                    f"🔔 NEW REGISTRATION REVIEW\n\n"
+                    f"Name: {update.effective_user.full_name}\n"
+                    f"Telegram ID: {uid}\n"
+                    f"Player ID: {text}",
+                    reply_markup=keyboard
+                )
+            except Exception as e:
+                print(f"Admin notification failed for {admin}: {e}")
+
+        await update.message.reply_text(
+            "Your Player ID has been submitted for admin review. "
+            "You will receive a message after a decision."
+        )
+        return
+
+    await update.message.reply_text("Use /help to see available commands.")
+
+
+async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id not in ADMIN_IDS:
+        await query.edit_message_text("Not authorized.")
+        return
+
+    action, uid = query.data.split(":")
+    uid = int(uid)
+
+    if action == "approve":
+        db.execute("UPDATE users SET approved=1 WHERE id=?", (uid,))
+        message = "✅ Registration approved."
+        user_message = "Your registration has been approved! Use /getsignal."
+    else:
+        db.execute("UPDATE users SET approved=0, player=NULL WHERE id=?", (uid,))
+        message = "❌ Registration rejected."
+        user_message = "Your registration was not approved. Please contact the administrator."
+
+    db.commit()
+    await query.edit_message_text(message)
+
+    try:
+        await context.bot.send_message(uid, user_message)
+    except Exception as e:
+        print(f"Could not notify user {uid}: {e}")
+
+
+async def set_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if len(context.args) < 3:
+        await update.message.reply_text("Use: /setsignal SAFE RISK TIME")
+        return
+
+    safe, risk = context.args[0], context.args[1]
+    signal_time = " ".join(context.args[2:])
+    db.execute(
+        "INSERT INTO signals(safe,risk,time) VALUES(?,?,?)",
+        (safe, risk, signal_time)
+    )
+    db.commit()
+    await update.message.reply_text("Signal updated.")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "/start - Start bot\n/getsignal - Get a signal\n/help - Help"
+    )
+
+
+def main():
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("getsignal", get_signal))
+    app.add_handler(CommandHandler("GetSignal", get_signal))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("setsignal", set_signal))
+    app.add_handler(CallbackQueryHandler(review))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
